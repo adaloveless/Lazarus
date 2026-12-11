@@ -116,8 +116,14 @@ type
     Src: string;
     SrcFilename: string;
     StartPos, EndPos: integer;
+    // VibePascal function-like (C++-grade) macros: NAME(a,b[,...]):=body
+    IsFunc: boolean;
+    IsVariadic: boolean;
+    ParamNames: string; // comma-separated, upper-cased formal names
   end;
   PSourceLinkMacro = ^TSourceLinkMacro;
+
+  TMacroArgList = array of string;
 
   { TSourceChangeStep is used to save the ChangeStep of every used file
     A ChangeStep is switching to or from an include file }
@@ -719,6 +725,11 @@ type
     procedure ClearMacros;
     function IndexOfMacro(MacroName: PChar; InsertPos: boolean): integer;
     procedure AddMacroSource(MacroID: integer);
+    // VibePascal function-like macros
+    function ReadMacroParams(out ParamNames: string; out IsVariadic: boolean): boolean;
+    function ReadMacroCallArgs(out Args: TMacroArgList): boolean;
+    function ExpandFuncMacro(Macro: PSourceLinkMacro; const Args: TMacroArgList): string;
+    procedure AddFuncMacroSource(MacroID: integer);
   protected
     // error: the error is in range Succ(ScannedRange)
     LastErrorMessage: string;
@@ -1908,7 +1919,10 @@ begin
       if FMacrosOn then begin
         MacroID:=IndexOfMacro(@Src[TokenStart],false);
         if MacroID>=0 then begin
-          AddMacroSource(MacroID);
+          if FMacros[MacroID].IsFunc then
+            AddFuncMacroSource(MacroID)
+          else
+            AddMacroSource(MacroID);
         end;
       end;
     end;
@@ -3958,8 +3972,10 @@ end;
 
 function TLinkScanner.DefineDirective: boolean;
 // {$define name} or {$define name:=value}
-var VariableName, NewValue: string;
-  NamePos: LongInt;
+// VibePascal also: {$define name(a,b[,...]):=body}  (function-like macro)
+var VariableName, NewValue, ParamNames: string;
+  NamePos, MacroIdx: LongInt;
+  IsFunc, IsVariadic: boolean;
 begin
   if StoreDirectives then
     FDirectives[FDirectivesCount-1].Kind:=lsdkDefine;
@@ -3967,6 +3983,12 @@ begin
   NamePos:=SrcPos;
   VariableName:=ReadUpperIdentifier;
   if (VariableName<>'') then begin
+    IsFunc:=false;
+    IsVariadic:=false;
+    ParamNames:='';
+    // function-like macro: '(' must immediately follow the name
+    if FMacrosOn and (SrcPos<=SrcLen) and (Src[SrcPos]='(') then
+      IsFunc:=ReadMacroParams(ParamNames,IsVariadic);
     ReadSpace;
     if FMacrosOn and (SrcPos<SrcLen)
     and (Src[SrcPos]=':') and (Src[SrcPos+1]='=')
@@ -3975,12 +3997,20 @@ begin
       inc(SrcPos,2);
       ReadSpace;
       NewValue:=copy(Src,SrcPos,CommentInnerEndPos-SrcPos);
-      if CompareIdentifiers(PChar(NewValue),'false')=0 then
+      if (not IsFunc) and (CompareIdentifiers(PChar(NewValue),'false')=0) then
         NewValue:='0'
-      else if CompareIdentifiers(PChar(NewValue),'true')=0 then
+      else if (not IsFunc) and (CompareIdentifiers(PChar(NewValue),'true')=0) then
         NewValue:='1';
       Values.Variables[VariableName]:=NewValue;
       AddMacroValue(@Src[NamePos],SrcPos,CommentInnerEndPos);
+      if IsFunc then begin
+        MacroIdx:=IndexOfMacro(@Src[NamePos],false);
+        if MacroIdx>=0 then begin
+          FMacros[MacroIdx].IsFunc:=true;
+          FMacros[MacroIdx].IsVariadic:=IsVariadic;
+          FMacros[MacroIdx].ParamNames:=ParamNames;
+        end;
+      end;
     end else begin
       // flag
       Values.Variables[VariableName]:='1';
@@ -4564,6 +4594,7 @@ begin
       //DebugLn(['TLinkScanner.ClearMacros ',GetIdentifier(Name),' ',SrcFilename]);
       Src:='';
       SrcFilename:='';
+      ParamNames:='';
     end;
   end;
   FMacroCount:=0;
@@ -4636,6 +4667,263 @@ begin
   TokenType:=lsttNone;
   // SrcPos was not touched and still stands behind the macro name
   //DebugLn(['TLinkScanner.AddMacroSource END Token=',copy(Src,TokenStart,SrcPos-TokenStart)]);
+end;
+
+function TLinkScanner.ReadMacroParams(out ParamNames: string; out IsVariadic: boolean): boolean;
+// At Src[SrcPos]='('. Reads the formal list of a function-like macro, advancing
+// SrcPos past the matching ')'. ParamNames = comma-separated upper-cased names.
+var
+  pname: string;
+begin
+  ParamNames:='';
+  IsVariadic:=false;
+  Result:=false;
+  if (SrcPos>SrcLen) or (Src[SrcPos]<>'(') then exit;
+  inc(SrcPos); // consume '('
+  ReadSpace;
+  while (SrcPos<=SrcLen) and (Src[SrcPos]<>')') do begin
+    if Src[SrcPos]='.' then begin
+      if (SrcPos+2<=SrcLen) and (Src[SrcPos+1]='.') and (Src[SrcPos+2]='.') then begin
+        inc(SrcPos,3);
+        IsVariadic:=true;
+        ReadSpace;
+      end;
+      break;
+    end;
+    pname:=ReadUpperIdentifier;
+    if pname='' then break;
+    if ParamNames<>'' then ParamNames:=ParamNames+',';
+    ParamNames:=ParamNames+pname;
+    ReadSpace;
+    if (SrcPos<=SrcLen) and (Src[SrcPos]=',') then begin
+      inc(SrcPos);
+      ReadSpace;
+    end else
+      break;
+  end;
+  if (SrcPos<=SrcLen) and (Src[SrcPos]=')') then begin
+    inc(SrcPos);
+    Result:=true;
+  end;
+end;
+
+function TLinkScanner.ReadMacroCallArgs(out Args: TMacroArgList): boolean;
+// At Src[SrcPos]='('. Reads a function-like macro's actual arguments, advancing
+// SrcPos past the matching ')'. Splits on top-level commas, honouring nested
+// ()/[] and single-quoted strings. 'NAME()' yields zero arguments.
+var
+  depth: integer;
+  cur: string;
+  started: boolean;
+
+  procedure flusharg;
+  var a,b: integer;
+  begin
+    a:=1; b:=length(cur);
+    while (a<=b) and (cur[a] in [' ',#9,#10,#13]) do inc(a);
+    while (b>=a) and (cur[b] in [' ',#9,#10,#13]) do dec(b);
+    SetLength(Args,length(Args)+1);
+    Args[high(Args)]:=copy(cur,a,b-a+1);
+    cur:='';
+  end;
+
+begin
+  Result:=false;
+  Args:=nil;
+  started:=false;
+  cur:='';
+  if (SrcPos>SrcLen) or (Src[SrcPos]<>'(') then exit;
+  inc(SrcPos); // consume '('
+  depth:=0;
+  while SrcPos<=SrcLen do begin
+    case Src[SrcPos] of
+    '(','[':
+      begin inc(depth); started:=true; cur:=cur+Src[SrcPos]; inc(SrcPos); end;
+    ')':
+      begin
+        if depth=0 then begin
+          inc(SrcPos);
+          if started then flusharg;
+          Result:=true;
+          exit;
+        end else begin
+          dec(depth); cur:=cur+')'; inc(SrcPos);
+        end;
+      end;
+    ']':
+      begin if depth>0 then dec(depth); cur:=cur+']'; inc(SrcPos); end;
+    ',':
+      begin
+        if depth=0 then begin flusharg; started:=true; inc(SrcPos); end
+        else begin cur:=cur+','; inc(SrcPos); end;
+      end;
+    '''':
+      begin
+        started:=true; cur:=cur+''''; inc(SrcPos);
+        while SrcPos<=SrcLen do begin
+          if Src[SrcPos]='''' then begin
+            cur:=cur+''''; inc(SrcPos);
+            if (SrcPos<=SrcLen) and (Src[SrcPos]='''') then begin cur:=cur+''''; inc(SrcPos); end
+            else break;
+          end else begin cur:=cur+Src[SrcPos]; inc(SrcPos); end;
+        end;
+      end;
+    else
+      begin
+        if not (Src[SrcPos] in [' ',#9,#10,#13]) then started:=true;
+        cur:=cur+Src[SrcPos]; inc(SrcPos);
+      end;
+    end;
+  end;
+end;
+
+function TLinkScanner.ExpandFuncMacro(Macro: PSourceLinkMacro; const Args: TMacroArgList): string;
+// Substitute parameters into the macro body; apply '#' stringize, '##' paste and
+// __VA_ARGS__. One-level (CodeTools does not re-scan the result), which is enough
+// for editor code tools.
+var
+  body, res, ident: string;
+  i, n, fixedcount, pidx, cp: integer;
+  ch: char;
+  params: TMacroArgList;
+
+  function paramindex(const nm: string): integer;
+  var k: integer; u: string;
+  begin
+    u:=UpperCaseStr(nm);
+    for k:=0 to high(params) do
+      if params[k]=u then begin Result:=k; exit; end;
+    Result:=-1;
+  end;
+
+  function stringize(const s: string): string;
+  var k: integer;
+  begin
+    Result:='''';
+    for k:=1 to length(s) do
+      if s[k]='''' then Result:=Result+'''''' else Result:=Result+s[k];
+    Result:=Result+'''';
+  end;
+
+  function vaargs: string;
+  var k: integer;
+  begin
+    Result:='';
+    for k:=fixedcount to high(Args) do begin
+      if k>fixedcount then Result:=Result+', ';
+      Result:=Result+Args[k];
+    end;
+  end;
+
+begin
+  // split ParamNames (comma separated) into params
+  params:=nil;
+  if Macro^.ParamNames<>'' then begin
+    i:=1; n:=length(Macro^.ParamNames);
+    while i<=n do begin
+      cp:=i;
+      while (i<=n) and (Macro^.ParamNames[i]<>',') do inc(i);
+      SetLength(params,length(params)+1);
+      params[high(params)]:=copy(Macro^.ParamNames,cp,i-cp);
+      if (i<=n) and (Macro^.ParamNames[i]=',') then inc(i);
+    end;
+  end;
+  fixedcount:=length(params);
+
+  body:=copy(Macro^.Src,Macro^.StartPos,Macro^.EndPos-Macro^.StartPos);
+  res:=''; n:=length(body); i:=1;
+  while i<=n do begin
+    ch:=body[i];
+    if ch='''' then begin
+      res:=res+ch; inc(i);
+      while i<=n do begin
+        res:=res+body[i];
+        if body[i]='''' then begin
+          inc(i);
+          if (i<=n) and (body[i]='''') then begin res:=res+''''; inc(i); end
+          else break;
+        end else inc(i);
+      end;
+      continue;
+    end;
+    if (ch='#') and (i<n) and (body[i+1]='#') then begin
+      while (length(res)>0) and (res[length(res)] in [' ',#9]) do
+        SetLength(res,length(res)-1);
+      inc(i,2);
+      while (i<=n) and (body[i] in [' ',#9]) do inc(i);
+      continue;
+    end;
+    if (ch='#') and (i<n) and (IsIdentStartChar[body[i+1]]) then begin
+      inc(i); ident:='';
+      while (i<=n) and (IsIdentChar[body[i]]) do begin ident:=ident+body[i]; inc(i); end;
+      pidx:=paramindex(ident);
+      if pidx>=0 then begin
+        if pidx<=high(Args) then res:=res+stringize(Args[pidx]) else res:=res+stringize('');
+      end else if (UpperCaseStr(ident)='__VA_ARGS__') and Macro^.IsVariadic then
+        res:=res+stringize(vaargs)
+      else
+        res:=res+'#'+ident;
+      continue;
+    end;
+    if IsIdentStartChar[ch] then begin
+      ident:='';
+      while (i<=n) and (IsIdentChar[body[i]]) do begin ident:=ident+body[i]; inc(i); end;
+      pidx:=paramindex(ident);
+      if pidx>=0 then begin
+        if pidx<=high(Args) then res:=res+Args[pidx];
+      end else if (UpperCaseStr(ident)='__VA_ARGS__') and Macro^.IsVariadic then
+        res:=res+vaargs
+      else
+        res:=res+ident;
+      continue;
+    end;
+    res:=res+ch; inc(i);
+  end;
+  Result:=res;
+end;
+
+procedure TLinkScanner.AddFuncMacroSource(MacroID: integer);
+// Expand a function-like macro call NAME(args...) at the use site: if the name is
+// followed by '(', read the arguments, substitute them into the body and splice
+// the result into the cleaned source. If no '(' follows, the name is left as a
+// plain identifier (C rule).
+var
+  Macro: PSourceLinkMacro;
+  Args: TMacroArgList;
+  ExpandedSrc: string;
+  OldCode: TSourceLog;
+  OldSrc, OldSrcFilename: string;
+  LookPos, CallEndPos: integer;
+begin
+  Macro:=@FMacros[MacroID];
+  // look ahead (past whitespace) for the opening '('
+  LookPos:=SrcPos;
+  while (LookPos<=SrcLen) and (Src[LookPos] in [' ',#9,#10,#13]) do inc(LookPos);
+  if (LookPos>SrcLen) or (Src[LookPos]<>'(') then
+    exit; // not a call: leave the identifier untouched
+  SrcPos:=LookPos;
+  if not ReadMacroCallArgs(Args) then
+    exit; // malformed argument list: best-effort, leave as-is
+  CallEndPos:=SrcPos; // just past ')'
+  ExpandedSrc:=ExpandFuncMacro(Macro,Args);
+
+  // flush cleaned source up to before the macro name
+  UpdateCleanedSource(TokenStart-1);
+  OldCode:=Code; OldSrc:=Src; OldSrcFilename:=SrcFilename;
+  // splice the computed expansion (mapped to the macro definition for navigation)
+  AddLink(Macro^.StartPos,Macro^.Code);
+  Code:=Macro^.Code;
+  Src:=ExpandedSrc;
+  SrcLen:=length(Src);
+  SrcFilename:=Macro^.SrcFilename;
+  CopiedSrcPos:=0;
+  UpdateCleanedSource(length(ExpandedSrc));
+  // restore original source, resume just past the call
+  Code:=OldCode; Src:=OldSrc; SrcLen:=length(Src); SrcFilename:=OldSrcFilename;
+  SrcPos:=CallEndPos;
+  CopiedSrcPos:=SrcPos-1;
+  AddLink(SrcPos,Code);
+  TokenType:=lsttNone;
 end;
 
 procedure TLinkScanner.AddSkipComment(IsStart: boolean);
