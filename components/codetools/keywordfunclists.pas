@@ -1423,8 +1423,9 @@ begin
     Add('WRITE'       ,{$ifdef FPC}@{$endif}AllwaysTrue);
     Add('WRITELN'     ,{$ifdef FPC}@{$endif}AllwaysTrue);
     Add('WRITESTR'    ,{$ifdef FPC}@{$endif}AllwaysTrue);
+    Add('OBFUSCATE'   ,{$ifdef FPC}@{$endif}AllwaysTrue); // VibePascal: compile-time string obfuscation intrinsic
   end;
-  
+
   WordIsTermOperator:=TKeyWordFunctionList.Create('WordIsTermOperator');
   KeyWordLists.Add(WordIsTermOperator);
   with WordIsTermOperator do begin
