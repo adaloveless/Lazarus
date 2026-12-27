@@ -76,7 +76,7 @@ interface
 {$EXTENDEDSYNTAX ON}
 {$LONGSTRINGS ON}
 {$IFDEF FPC}
-  {$MODE DELPHI} // Delphi-compatible mode in FreePascal
+  {$MODE DELPHI}{$UNDEF UNICODE} // Delphi-compatible mode in FreePascal; string is AnsiString, also with -Munleashed
   {$INLINE ON}
 {$ENDIF}
 // ======== Define options for TRegExpr engine
